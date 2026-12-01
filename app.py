@@ -19,6 +19,20 @@ from datetime import datetime
 import glob
 import deer_vit
 
+# Cap CPU threads. In a container, os.cpu_count() reports the host's cores, not
+# the service's allowance, so PyTorch/OpenCV default to far too many threads and
+# thrash. Tune with the TORCH_THREADS variable on Railway without a code change.
+TORCH_THREADS = int(os.environ.get('TORCH_THREADS', '2'))
+torch.set_num_threads(TORCH_THREADS)
+torch.set_num_interop_threads(1)
+cv2.setNumThreads(TORCH_THREADS)
+try:
+    _affinity = len(os.sched_getaffinity(0))
+except AttributeError:
+    _affinity = None
+print(f"CPU: os.cpu_count={os.cpu_count()} affinity={_affinity} "
+      f"torch threads={torch.get_num_threads()} (TORCH_THREADS={TORCH_THREADS})")
+
 app = Flask(__name__)
 CORS(app, origins="*")
 
