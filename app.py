@@ -17,6 +17,7 @@ import traceback
 import urllib.request
 from datetime import datetime
 import glob
+import deer_vit
 
 app = Flask(__name__)
 CORS(app, origins="*")
@@ -481,17 +482,83 @@ class SingleModelAnalyzer:
             return {'success': False, 'error': str(e)}
 
 
+class ViTAnalyzer(SingleModelAnalyzer):
+    """Trail-camera model: one DINOv3 ViT-B (vit_base_dinov3, 256 px), trained in
+    the buck repo (experiments/2026-11-30_deploy_candidate). Same JSON response as
+    SingleModelAnalyzer; preprocessing and heatmap come from deer_vit.py so the
+    inputs match training exactly (INTER_AREA resize to 256, ImageNet norm)."""
+
+    def __init__(self, checkpoint_path, model_name):
+        print(f"Loading {model_name} ViT model...")
+        self.model_name = model_name
+        self.model = deer_vit.load(checkpoint_path)
+        self.label_mapping = {age: i for i, age in enumerate(deer_vit.CLASS_AGES)}
+        self.num_classes = len(deer_vit.CLASS_AGES)
+        self.input_size = (deer_vit.SIZE, deer_vit.SIZE)
+        print(f"Loaded {model_name} ViT successfully")
+
+    def _decode(self, image_data):
+        if ',' in image_data:
+            image_data = image_data.split(',')[1]
+        image_array = np.frombuffer(base64.b64decode(image_data), np.uint8)
+        img = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Could not decode image")
+        return img  # BGR, as deer_vit expects
+
+    def analyze_image(self, image_data, include_heatmap=False):
+        try:
+            img = self._decode(image_data)
+            result = deer_vit.predict(self.model, img)
+
+            heatmap_base64 = None
+            if include_heatmap:
+                try:
+                    cam, rgb = deer_vit.heatmap(self.model, img)
+                    overlay = self.create_processed_heatmap_overlay(rgb, cam)
+                    buffer = io.BytesIO()
+                    Image.fromarray(overlay).save(buffer, format='PNG')
+                    heatmap_base64 = base64.b64encode(buffer.getvalue()).decode()
+                except Exception as e:
+                    print(f"Heatmap error: {e}")
+                    traceback.print_exc()
+
+            return {
+                'success': True,
+                'age': float(result['age']),
+                'confidence': float(result['confidence']),
+                'heatmap_base64': heatmap_base64,
+                'all_probabilities': result['all_probabilities']
+            }
+
+        except Exception as e:
+            print(f"Analysis error: {e}")
+            traceback.print_exc()
+            return {'success': False, 'error': str(e)}
+
+
 jawbone_analyzer = None
 trailcam_analyzer = None
+
+# Which trail-camera model to serve: "vit" (new) or "b5" (previous model, kept
+# for rollback: set TRAILCAM_MODEL=b5 and redeploy, no code change needed).
+TRAILCAM_MODEL = os.environ.get('TRAILCAM_MODEL', 'vit').lower()
+MODEL_DIR = os.environ.get('MODEL_DIR', '/app')
+# Direct-download Dropbox link to vit_base_dinov3_full_s42_fp16.pth (file kept in
+# deer-age-api/ on Dropbox). TRAILCAM_VIT_URL overrides it.
+VIT_URL = os.environ.get('TRAILCAM_VIT_URL', 'https://www.dropbox.com/scl/fi/fw24w7wg8cri84luh3t68/vit_base_dinov3_full_s42_fp16.pth?rlkey=ooxkvqu203l3lk0nasi129af4&dl=1')
 
 
 def download_model(model_type):
     if model_type == 'jawbone':
         MODEL_URL = "https://www.dropbox.com/scl/fi/ziq8fbcx7l8jlk3ea5ofd/jawbone_ensemble.pth?rlkey=y7e51qh7xdvfj5k05x6ml4xzw&st=ndzw14qe&dl=1"
-        local_path = "/app/jawbone_ensemble.pth"
+        local_path = os.path.join(MODEL_DIR, "jawbone_ensemble.pth")
+    elif TRAILCAM_MODEL == 'vit':
+        MODEL_URL = VIT_URL
+        local_path = os.path.join(MODEL_DIR, "vit_base_dinov3_full_s42_fp16.pth")
     else:
         MODEL_URL = "https://www.dropbox.com/scl/fi/9parnlqr3zgl7blr39vwc/251809_enb5.pth?rlkey=tdktdgobsloihf975fzprljs6&dl=1"
-        local_path = "/app/251809_enb5.pth"
+        local_path = os.path.join(MODEL_DIR, "251809_enb5.pth")
 
     if os.path.exists(local_path) and os.path.getsize(local_path) > 1000000:
         return local_path
@@ -581,8 +648,9 @@ def init_models():
 
         trailcam_path = download_model('trailcam')
         if trailcam_path:
-            trailcam_analyzer = SingleModelAnalyzer(trailcam_path, 'trailcam')
-            print("Trail camera model loaded!")
+            analyzer_cls = ViTAnalyzer if TRAILCAM_MODEL == 'vit' else SingleModelAnalyzer
+            trailcam_analyzer = analyzer_cls(trailcam_path, 'trailcam')
+            print(f"Trail camera model loaded! ({TRAILCAM_MODEL})")
 
         print("Models ready!")
         return True

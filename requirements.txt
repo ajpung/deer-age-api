@@ -7,4 +7,4 @@ opencv-python-headless
 Pillow
 torch
 torchvision  
-timm
+timm>=1.0.20
